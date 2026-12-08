@@ -1,15 +1,39 @@
 use crate::{model::*, platform::*, tasks};
-use anyhow::{Result, ensure};
-use std::{fs, path::Path};
+use anyhow::{Context, Result, ensure};
+use std::{
+    ffi::OsString, fs, io, os::windows::ffi::OsStringExt, path::Path, thread, time::Duration,
+};
 use windows::{
     Win32::{
-        Foundation::*, Security::Authorization::ConvertStringSidToSidW, Security::PSID,
-        System::Threading::*, UI::Shell::*,
+        Foundation::*,
+        Security::Authorization::ConvertStringSidToSidW,
+        Security::PSID,
+        System::{Diagnostics::ToolHelp::*, Threading::*},
+        UI::Shell::*,
     },
-    core::PCWSTR,
+    core::{HRESULT, PCWSTR, PWSTR},
 };
 use winreg::{RegKey, enums::*};
 const UNINSTALL: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SecureKon";
+
+fn remove_with_retry(p: &Path, remove: impl Fn(&Path) -> io::Result<()>) -> Result<()> {
+    let mut retries = 20;
+    loop {
+        match remove(p) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e)
+                if retries > 0
+                    && matches!(e.raw_os_error(), Some(code) if code == ERROR_SHARING_VIOLATION.0 as i32 || code == ERROR_LOCK_VIOLATION.0 as i32) =>
+            {
+                retries -= 1;
+                thread::sleep(Duration::from_millis(250));
+            }
+            Err(e) => return Err(e).with_context(|| format!("Cannot remove {}", p.display())),
+        }
+    }
+}
+
 fn clean_tree(p: &Path) -> Result<()> {
     safe_path(p)?;
     if p.exists() {
@@ -20,10 +44,10 @@ fn clean_tree(p: &Path) -> Result<()> {
             if e.file_type()?.is_dir() {
                 clean_tree(&q)?;
             } else {
-                fs::remove_file(q)?;
+                remove_with_retry(&q, |p| fs::remove_file(p))?;
             }
         }
-        fs::remove_dir(p)?;
+        remove_with_retry(p, |p| fs::remove_dir(p))?;
     }
     Ok(())
 }
@@ -156,7 +180,7 @@ pub fn remove_runner(pid: u32) -> Result<()> {
     for id in [&FOLDERID_Programs, &FOLDERID_Startup] {
         let p = known(id)?.join("SecureKon.lnk");
         if p.exists() {
-            fs::remove_file(p)?;
+            remove_with_retry(&p, |p| fs::remove_file(p))?;
         }
     }
     if let Ok(k) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(
@@ -171,6 +195,87 @@ pub fn remove_runner(pid: u32) -> Result<()> {
     );
     Ok(())
 }
+
+struct ProcessHandle(HANDLE);
+
+impl Drop for ProcessHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+fn stop_installed_processes() -> Result<()> {
+    let executable = exe_path()?;
+    let target = match executable.canonicalize() {
+        Ok(path) => path,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(e).with_context(|| format!("Cannot identify {}", executable.display()));
+        }
+    };
+    let snapshot = ProcessHandle(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)? });
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut entry_result = unsafe { Process32FirstW(snapshot.0, &mut entry) };
+    while entry_result.is_ok() {
+        let name = entry
+            .szExeFile
+            .split(|unit| *unit == 0)
+            .next()
+            .unwrap_or_default();
+        if String::from_utf16_lossy(name).eq_ignore_ascii_case("SecureKon.exe")
+            && let Ok(process) = unsafe {
+                OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+                    false,
+                    entry.th32ProcessID,
+                )
+            }
+        {
+            let process = ProcessHandle(process);
+            let mut buffer = [0u16; 32768];
+            let mut length = buffer.len() as u32;
+            if unsafe {
+                QueryFullProcessImageNameW(
+                    process.0,
+                    PROCESS_NAME_WIN32,
+                    PWSTR(buffer.as_mut_ptr()),
+                    &mut length,
+                )
+            }
+            .is_ok()
+                && let Ok(path) =
+                    std::path::PathBuf::from(OsString::from_wide(&buffer[..length as usize]))
+                        .canonicalize()
+                && path == target
+                && unsafe { WaitForSingleObject(process.0, 500) } != WAIT_OBJECT_0
+            {
+                // The held handle identifies the verified image even if its PID is reused.
+                let stopped = unsafe { TerminateProcess(process.0, 0) };
+                ensure!(
+                    unsafe { WaitForSingleObject(process.0, 5000) } == WAIT_OBJECT_0,
+                    "Cannot stop {} (PID {}): {:?}",
+                    executable.display(),
+                    entry.th32ProcessID,
+                    stopped.err()
+                );
+            }
+        }
+        entry_result = unsafe { Process32NextW(snapshot.0, &mut entry) };
+    }
+    if let Err(error) = entry_result {
+        ensure!(
+            error.code() == HRESULT::from_win32(ERROR_NO_MORE_FILES.0),
+            "{error}"
+        );
+    }
+    Ok(())
+}
+
 pub fn uninstall(pid: u32) -> Result<()> {
     ensure!(is_admin(), "Administrator permission required");
     unsafe {
@@ -187,6 +292,8 @@ pub fn uninstall(pid: u32) -> Result<()> {
         }
     }
     tasks::delete(tasks::NAME)?;
+    stop_installed_processes()?;
+    crate::dns::restore_owned_ipv6_bindings()?;
     for p in [install_dir()?, data_dir()?] {
         trusted_existing(&p)?;
         clean_tree(&p)?;

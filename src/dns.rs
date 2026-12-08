@@ -527,19 +527,24 @@ fn ipv6_dns_override_path(a: &Adapter) -> Result<PathBuf> {
     Ok(data_dir()?.join(format!("ipv6-dns-override-{:?}.json", a.guid)))
 }
 
-fn set_ipv6_dns_source(a: &Adapter, automatic: bool) -> Result<()> {
+fn system_tool(path: &str) -> Result<Command> {
     let mut directory = [0u16; 260];
     let length = unsafe { GetSystemDirectoryW(Some(&mut directory)) } as usize;
     ensure!(
         length > 0 && length < directory.len(),
         "Cannot locate Windows system directory"
     );
-    let executable = PathBuf::from(OsString::from_wide(&directory[..length])).join("netsh.exe");
+    let executable = PathBuf::from(OsString::from_wide(&directory[..length])).join(path);
     let mut command = Command::new(executable);
+    command.creation_flags(CREATE_NO_WINDOW.0);
+    Ok(command)
+}
+
+fn set_ipv6_dns_source(a: &Adapter, automatic: bool) -> Result<()> {
+    let mut command = system_tool("netsh.exe")?;
     command
         .args(["interface", "ipv6", "set", "dnsservers"])
-        .arg(format!("name={}", a.index))
-        .creation_flags(CREATE_NO_WINDOW.0);
+        .arg(format!("name={}", a.index));
     if automatic {
         command.arg("source=dhcp");
     } else {
@@ -558,7 +563,61 @@ fn set_ipv6_dns_source(a: &Adapter, automatic: bool) -> Result<()> {
     Ok(())
 }
 
-fn suppress_automatic_ipv6_dns(a: &Adapter) -> Result<bool> {
+fn ipv6_binding_path(a: &Adapter) -> Result<PathBuf> {
+    Ok(data_dir()?.join(format!("ipv6-binding-owned-{:?}.json", a.guid)))
+}
+
+fn set_ipv6_binding(a: &Adapter, enabled: bool) -> Result<()> {
+    let enabled = if enabled { "$true" } else { "$false" };
+    let script = format!(
+        r#"$ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSHOME 'Modules\NetAdapter\NetAdapter.psd1')
+$id = [guid]'{:?}'
+$adapter = @(Get-NetAdapter -IncludeHidden | Where-Object {{ $_.InterfaceGuid -and [guid]$_.InterfaceGuid -eq $id }})
+if ($adapter.Count -ne 1) {{ throw 'SecureKon network adapter was not found' }}
+$name = [WildcardPattern]::Escape($adapter[0].Name)
+$binding = @(Get-NetAdapterBinding -Name $name -IncludeHidden -ComponentID ms_tcpip6)
+if ($binding.Count -ne 1) {{ throw 'IPv6 binding was not found' }}
+if ($binding[0].Enabled -ne {enabled}) {{
+    Set-NetAdapterBinding -InputObject $binding[0] -Enabled {enabled} -Confirm:$false
+}}
+$current = @(Get-NetAdapterBinding -Name $name -IncludeHidden -ComponentID ms_tcpip6)
+if ($current.Count -ne 1 -or $current[0].Enabled -ne {enabled}) {{ throw 'IPv6 binding verification failed' }}
+"#,
+        a.guid
+    );
+    let output = system_tool(r"WindowsPowerShell\v1.0\powershell.exe")?
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
+        .arg(script)
+        .output()
+        .context("Cannot configure adapter IPv6 binding")?;
+    ensure!(
+        output.status.success(),
+        "Cannot configure adapter IPv6 binding ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
+}
+
+fn restore_ipv6_binding(a: &Adapter) -> Result<bool> {
+    let path = ipv6_binding_path(a)?;
+    if !path.try_exists()? {
+        return Ok(false);
+    }
+    set_ipv6_binding(a, true)?;
+    std::fs::remove_file(path)?;
+    Ok(true)
+}
+
+pub fn restore_owned_ipv6_bindings() -> Result<()> {
+    for a in adapters(false)? {
+        restore_ipv6_binding(&a).with_context(|| format!("{} / IPv6 binding", a.name))?;
+    }
+    Ok(())
+}
+
+fn suppress_automatic_ipv6_dns(a: &Adapter, c: &Config, deadline: Instant) -> Result<bool> {
     if effective_dns(a, true)?.is_empty() {
         return Ok(false);
     }
@@ -570,25 +629,49 @@ fn suppress_automatic_ipv6_dns(a: &Adapter) -> Result<bool> {
     let path = ipv6_dns_override_path(a)?;
     // Record intent first so automatic DNS can be restored after interruption.
     atomic_json(&path, &true)?;
-    let applied = (|| -> Result<()> {
+    let applied = (|| -> Result<bool> {
         set_ipv6_dns_source(a, false)?;
         for _ in 0..3 {
             if effective_dns(a, true)?.is_empty() {
-                return Ok(());
+                return Ok(true);
             }
             std::thread::sleep(Duration::from_millis(200));
         }
-        ensure!(
-            effective_dns(a, true)?.is_empty(),
-            "Windows still has effective IPv6 DNS servers"
-        );
-        Ok(())
+        Ok(effective_dns(a, true)?.is_empty())
     })();
-    if let Err(error) = applied {
-        set_ipv6_dns_source(a, true).with_context(|| {
-            format!("IPv6 DNS override failed ({error:#}); restoring automatic DNS also failed")
-        })?;
-        std::fs::remove_file(path)?;
+    if matches!(applied, Ok(true)) {
+        return Ok(true);
+    }
+    set_ipv6_dns_source(a, true).context("Restoring automatic IPv6 DNS source")?;
+    std::fs::remove_file(path)?;
+    applied?;
+
+    // Windows may retain a resolver learned from the network despite an empty
+    // static list. Only unbind on an adapter with a working selected IPv4 DNS.
+    ensure!(
+        !has_v6_path(a)?,
+        "An IPv6 route appeared during DNS configuration"
+    );
+    let path = ipv6_binding_path(a)?;
+    atomic_json(&path, &true)?;
+    let apply = (|| -> Result<()> {
+        set_ipv6_binding(a, false)?;
+        for _ in 0..30 {
+            if let Some(current) = adapters(true)?.into_iter().find(|x| x.guid == a.guid)
+                && !current.v6
+                && current.v4
+                && same_addresses(&effective_dns(&current, false)?, &c.ipv4)
+            {
+                probe_servers(&current, &c.ipv4, &c.url, deadline)?;
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        anyhow::bail!("The adapter did not return with the selected IPv4 DNS")
+    })();
+    if let Err(error) = apply {
+        restore_ipv6_binding(a)
+            .with_context(|| format!("{error:#}; IPv6 binding rollback failed"))?;
         return Err(error);
     }
     Ok(true)
@@ -638,6 +721,7 @@ fn reset_static_dns(a: &Adapter, v6: bool, reset_profile: bool) -> Result<bool> 
 
 fn windows_automatic() -> Result<ApplyResult> {
     let mut errors = Vec::new();
+    restore_owned_ipv6_bindings()?;
     // Include disconnected physical adapters, so reconnecting cannot bring back
     // stale static DNS. Virtual/VPN adapters and IP addressing are untouched.
     for a in adapters(false)? {
@@ -698,7 +782,27 @@ fn apply_windows(c: &Config, wait: bool) -> Result<ApplyResult> {
     let mut checks = Vec::new();
     let mut deferred = false;
     let mut ipv4_only = false;
-    for a in &list {
+    for adapter in &mut list {
+        if restore_ipv6_binding(adapter)? {
+            let mut current = None;
+            for _ in 0..16 {
+                current = adapters(true)?.into_iter().find(|x| x.guid == adapter.guid);
+                if let Some(a) = &current
+                    && a.v6
+                    && has_v6_path(a)?
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            if let Some(current) = current {
+                *adapter = current;
+            } else {
+                deferred = true;
+                continue;
+            }
+        }
+        let a = &*adapter;
         let mut check = ConnectivityCheck {
             adapter: a.name.clone(),
             ipv4: "Disabled".into(),
@@ -753,7 +857,7 @@ fn apply_windows(c: &Config, wait: bool) -> Result<ApplyResult> {
                         Ok(Some(v)) => {
                             changed |= v;
                             if ipv4_ready {
-                                match suppress_automatic_ipv6_dns(a) {
+                                match suppress_automatic_ipv6_dns(a, c, deadline) {
                                     Ok(v) => changed |= v,
                                     Err(e) => errors
                                         .push(format!("{} / IPv6 DNS override: {e:#}", a.name)),
