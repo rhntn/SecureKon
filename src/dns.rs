@@ -5,7 +5,11 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use std::{
+    ffi::OsString,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    os::windows::{ffi::OsStringExt, process::CommandExt},
+    path::PathBuf,
+    process::Command,
     time::{Duration, Instant},
 };
 use windows::{
@@ -13,6 +17,7 @@ use windows::{
         Foundation::*,
         NetworkManagement::{IpHelper::*, Ndis::IfOperStatusUp},
         Networking::WinSock::*,
+        System::{SystemInformation::GetSystemDirectoryW, Threading::CREATE_NO_WINDOW},
     },
     core::PWSTR,
 };
@@ -518,6 +523,77 @@ fn clear_owned_v6(a: &Adapter, legacy: Option<&Config>) -> Result<Option<bool>> 
     reset_static_dns(a, true, false).map(Some)
 }
 
+fn ipv6_dns_override_path(a: &Adapter) -> Result<PathBuf> {
+    Ok(data_dir()?.join(format!("ipv6-dns-override-{:?}.json", a.guid)))
+}
+
+fn set_ipv6_dns_source(a: &Adapter, automatic: bool) -> Result<()> {
+    let mut directory = [0u16; 260];
+    let length = unsafe { GetSystemDirectoryW(Some(&mut directory)) } as usize;
+    ensure!(
+        length > 0 && length < directory.len(),
+        "Cannot locate Windows system directory"
+    );
+    let executable = PathBuf::from(OsString::from_wide(&directory[..length])).join("netsh.exe");
+    let mut command = Command::new(executable);
+    command
+        .args(["interface", "ipv6", "set", "dnsservers"])
+        .arg(format!("name={}", a.index))
+        .creation_flags(CREATE_NO_WINDOW.0);
+    if automatic {
+        command.arg("source=dhcp");
+    } else {
+        command.args(["source=static", "address=none", "validate=no"]);
+    }
+    let output = command
+        .output()
+        .context("Cannot configure IPv6 DNS source")?;
+    ensure!(
+        output.status.success(),
+        "Cannot configure IPv6 DNS source ({}): {} {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout).trim(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
+}
+
+fn suppress_automatic_ipv6_dns(a: &Adapter) -> Result<bool> {
+    if effective_dns(a, true)?.is_empty() {
+        return Ok(false);
+    }
+    ensure!(
+        static_dns(a, true)?.trim().is_empty() && profile_is_automatic(&read(a.guid, true)?.0)?,
+        "IPv6 DNS has a static adapter or connection profile configuration"
+    );
+
+    let path = ipv6_dns_override_path(a)?;
+    // Record intent first so automatic DNS can be restored after interruption.
+    atomic_json(&path, &true)?;
+    let applied = (|| -> Result<()> {
+        set_ipv6_dns_source(a, false)?;
+        for _ in 0..3 {
+            if effective_dns(a, true)?.is_empty() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        ensure!(
+            effective_dns(a, true)?.is_empty(),
+            "Windows still has effective IPv6 DNS servers"
+        );
+        Ok(())
+    })();
+    if let Err(error) = applied {
+        set_ipv6_dns_source(a, true).with_context(|| {
+            format!("IPv6 DNS override failed ({error:#}); restoring automatic DNS also failed")
+        })?;
+        std::fs::remove_file(path)?;
+        return Err(error);
+    }
+    Ok(true)
+}
+
 fn reset_static_dns(a: &Adapter, v6: bool, reset_profile: bool) -> Result<bool> {
     if static_dns(a, v6)?.trim().is_empty()
         && (!reset_profile || profile_is_automatic(&read(a.guid, v6)?.0)?)
@@ -570,6 +646,15 @@ fn windows_automatic() -> Result<ApplyResult> {
                 errors.push(format!("{} / IPv{}: {e:#}", a.name, if v6 { 6 } else { 4 }));
             }
         }
+        if a.v6 {
+            let path = ipv6_dns_override_path(&a)?;
+            if path.try_exists()? {
+                match set_ipv6_dns_source(&a, true) {
+                    Ok(()) => std::fs::remove_file(path)?,
+                    Err(e) => errors.push(format!("{} / IPv6: {e:#}", a.name)),
+                }
+            }
+        }
     }
     ensure!(errors.is_empty(), "{}", errors.join("\n"));
     Ok(ApplyResult {
@@ -620,6 +705,7 @@ fn apply_windows(c: &Config, wait: bool) -> Result<ApplyResult> {
             ipv6: "Disabled".into(),
             detail: String::new(),
         };
+        let mut ipv4_ready = false;
         if a.v6
             && let Some(previous) = legacy.as_ref()
             && matches(&read(a.guid, true)?.0, &previous.ipv6, &previous.url)
@@ -629,15 +715,24 @@ fn apply_windows(c: &Config, wait: bool) -> Result<ApplyResult> {
             atomic_json(&ownership_path(a)?, previous)?;
         }
         if a.v4 {
-            match connectivity::retry(
+            let ipv4_applied = match connectivity::retry(
                 || apply_adapter(a, &c.ipv4, &c.url, false),
                 || std::thread::sleep(Duration::from_millis(500)),
             ) {
-                Ok(v) => changed |= v,
-                Err(e) => errors.push(format!("{} / IPv4: {e:#}", a.name)),
-            }
+                Ok(v) => {
+                    changed |= v;
+                    true
+                }
+                Err(e) => {
+                    errors.push(format!("{} / IPv4: {e:#}", a.name));
+                    false
+                }
+            };
             match probe_servers(a, &c.ipv4, &c.url, deadline) {
-                Ok(()) => check.ipv4 = "Reachable".into(),
+                Ok(()) => {
+                    check.ipv4 = "Reachable".into();
+                    ipv4_ready = ipv4_applied;
+                }
                 Err(e) => {
                     check.ipv4 = "Unverified".into();
                     deferred = true;
@@ -655,7 +750,16 @@ fn apply_windows(c: &Config, wait: bool) -> Result<ApplyResult> {
                     check.ipv6 = "NoPath".into();
                     ipv4_only = true;
                     match clear_owned_v6(a, legacy.as_ref()) {
-                        Ok(Some(v)) => changed |= v,
+                        Ok(Some(v)) => {
+                            changed |= v;
+                            if ipv4_ready {
+                                match suppress_automatic_ipv6_dns(a) {
+                                    Ok(v) => changed |= v,
+                                    Err(e) => errors
+                                        .push(format!("{} / IPv6 DNS override: {e:#}", a.name)),
+                                }
+                            }
+                        }
                         Ok(None) => {
                             deferred = true;
                             check.detail.push_str("IPv6: no usable path; DNS settings not owned by SecureKon were preserved");
@@ -674,7 +778,13 @@ fn apply_windows(c: &Config, wait: bool) -> Result<ApplyResult> {
                         || apply_adapter(a, &c.ipv6, &c.url, true),
                         || std::thread::sleep(Duration::from_millis(500)),
                     ) {
-                        Ok(v) => changed |= v,
+                        Ok(v) => {
+                            changed |= v;
+                            let path = ipv6_dns_override_path(a)?;
+                            if path.try_exists()? {
+                                std::fs::remove_file(path)?;
+                            }
+                        }
                         Err(e) => errors.push(format!("{} / IPv6: {e:#}", a.name)),
                     }
                 }
