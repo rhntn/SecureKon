@@ -1,14 +1,14 @@
 {
-  "version": "2.0.1",
+  "version": "2.0.2",
   "target": "x86_64-pc-windows-gnullvm",
   "rust": "1.100.1",
-  "installer_sha256": "5a22ed9f108a86071d289dbc86320bafc1607365bc40798408eb2a3c7bcdf3f6",
+  "installer_sha256": "909ccb5a97d88f9664577a39f126ba01bb02dd3a0ad79a0dc27a153e5a9903d4",
   "installer_bytes": 8977920,
   "unit_tests_passed": 26,
   "windows_target_clippy": "x86_64-pc-windows-gnu passed with warnings denied",
   "runtime_windows_tested": false,
   "local_https_ipv4_ipv6_tests": true,
-  "base_commit": "29bd6f9d9c86354ea22b480b02cffa8db87a6062",
-  "original_installer_sha256": "447a6435d106a66203caf8307983d210166a0c2b432a9c236c08511cdaeee121",
+  "base_commit": "f769a46628c6d0cf9320be3a9c10496a27676c3e",
+  "original_installer_sha256": "5a22ed9f108a86071d289dbc86320bafc1607365bc40798408eb2a3c7bcdf3f6",
   "windows_self_test_passed": null
 }
